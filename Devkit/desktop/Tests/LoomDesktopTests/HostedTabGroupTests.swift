@@ -162,5 +162,57 @@ final class HostedTabGroupTests: XCTestCase {
         XCTAssertEqual(try marker(hosted), slot(3))
         XCTAssertEqual(takeEvents(), [])
     }
+
+    func testTheLensNeedsTheAnswerOfTheAppAndGlassThatWorks() throws {
+        let glass = (GlassSetting.requested, GlassSetting.supported, GlassSetting.reducesTransparency)
+        defer { (GlassSetting.requested, GlassSetting.supported, GlassSetting.reducesTransparency) = glass }
+        (GlassSetting.requested, GlassSetting.supported, GlassSetting.reducesTransparency) = (.gpui, { true }, false)
+        var answer = false
+        LoomTabGroup.lensEnabled = { answer }
+        let hosted = try open(), tabs = try XCTUnwrap(hosted.screen.painter.tabs)
+        func click(_ index: Int) {
+            press(item(index))
+            release(item(index))
+        }
+        XCTAssertFalse(tabs.hasLens)
+        answer = true
+        click(1)
+        XCTAssertTrue(tabs.hasLens)
+        press(item(1))
+        for _ in 0 ..< 180 { show(after: 1.0 / 60) }
+        XCTAssertEqual(tabs.look(at: hosted.screen.clock.now)?.lift, 1)
+        XCTAssertEqual(tabs.look(at: hosted.screen.clock.now)?.frame, slot(1).insetBy(dx: -8, dy: -8))
+        release(item(1))
+        GlassSetting.supported = { false }
+        click(2)
+        XCTAssertFalse(tabs.hasLens, "the app may say yes on a machine that cannot draw glass")
+        (GlassSetting.supported, GlassSetting.reducesTransparency) = ({ true }, true)
+        click(1)
+        XCTAssertFalse(tabs.hasLens)
+        GlassSetting.reducesTransparency = false
+        hosted.view.runtime.set("group", .record(["selected": .int(3), "reorder": .bool(true), "hidden": .bool(false)]))
+        show(after: 0)
+        XCTAssertTrue(tabs.hasLens, "an update of the document asks as well")
+    }
+
+    func testAHoldIsMeasuredBetweenTheEventsAndNotWhenTheyArrive() throws {
+        var happened = 10.0
+        LoomTabGroup.eventTime = { happened }
+        _ = try open()
+        press(item(0))
+        show(after: 1)
+        happened = 10.1
+        drag(item(2))
+        release(item(2))
+        XCTAssertEqual(takeEvents(), ["preview0", "preview2", "drop2", "preview-1"])
+    }
+
+    func testTheReducedMotionOfTheAppMovesTheMarkerAtOnce() throws {
+        LoomTabGroup.reduceMotion = { true }
+        let hosted = try open()
+        hosted.view.runtime.set("group", .record(["selected": .int(3), "reorder": .bool(true), "hidden": .bool(false)]))
+        show(after: 0)
+        XCTAssertEqual(try marker(hosted), slot(3))
+    }
 }
 #endif
