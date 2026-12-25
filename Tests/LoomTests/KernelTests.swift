@@ -231,11 +231,11 @@ final class KernelTests: XCTestCase {
         let i = try XCTUnwrap(doc.exprs.indices.max { doc.exprs[$0].code.count < doc.exprs[$1].code.count })
         let k = try XCTUnwrap(Kernel.build(i, doc.exprs))
         for args in [[Value.double(1.25), .double(-0.5)], [.int(3), .int(2)], [.double(0.1), .int(7)]] {
-            let before = k.slowSteps
+            let before = k.spare?.regs.frame.slowSteps
             var steps = 0
             let got = try XCTUnwrap(k.run([], ValueBuffer(args), nil, doc.exprs, &steps))
             XCTAssertTrue(same(got, VM.eval(doc.exprs[i], slots: [], locals: args, env: nil, program: doc.exprs)))
-            XCTAssertEqual(k.slowSteps, before, "args \(args)")
+            XCTAssertEqual(k.spare?.regs.frame.slowSteps, before, "args \(args)")
         }
     }
 

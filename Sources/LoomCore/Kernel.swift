@@ -208,7 +208,7 @@ struct KTextMemo {
     }
 }
 
-struct KRegs {
+struct KRegs: ~Copyable {
     var s: ContiguousArray<KS>
     var v: ContiguousArray<Value>
     var l: ContiguousArray<[Value]>
@@ -216,30 +216,57 @@ struct KRegs {
     var cache: ContiguousArray<UInt64>
     var columns: ContiguousArray<KColumn>
     var code: ContiguousArray<KI>
-    var args: ContiguousArray<Value>
-    var memos: ContiguousArray<KTextMemo>
-    var gen: UInt64
+    var frame: KFrame
 }
 
-struct KFrame {
+final class KRegisterFile {
+    var regs: KRegs
+
+    init(_ regs: consuming KRegs) { self.regs = regs }
+}
+
+struct KFrame: ~Copyable {
     var membership = ListMembership.first
-    var args: ContiguousArray<Value>
-    var memos = ContiguousArray<KTextMemo>()
+    var args = ContiguousArray<Value>()
+    var memos: ContiguousArray<KTextMemo>
     var lastLower: (input: String, output: Value)? = nil
     var lastIndexOf: (text: String, part: String, index: Int)? = nil
     var lastSubstr: (text: String, pos: Int, byte: Int)? = nil
-    var slots: [Value]
-    var target: [Value]
-    var locals: ValueBuffer
+    var slots: [Value] = []
+    var target: [Value] = []
+    var locals = ValueBuffer.empty
     var gen: UInt64
     var log = KLog()
+    var slowSteps = 0
     let consts: [Value]
     let shapes: [LoomShape]
     let names: [String]
     let operands: [Int32]
-    let env: LoomEnvironment?
-    let program: [Expr]
-    let loop: KLoopRun?
+    var env: LoomEnvironment?
+    var program: [Expr] = []
+    var loop: KLoopRun?
+
+    mutating func begin(_ slots: [Value], _ locals: ValueBuffer, _ env: LoomEnvironment?, _ program: [Expr], _ loop: KLoopRun?) {
+        self.slots = slots
+        self.locals = locals
+        self.env = env
+        self.program = program
+        self.loop = loop
+    }
+
+    mutating func end() {
+        begin([], .empty, nil, [], nil)
+        membership = .first
+        lastLower = nil
+        lastIndexOf = nil
+        lastSubstr = nil
+        if !args.isEmpty { args.removeAll(keepingCapacity: true) }
+        var j = 0
+        while j < memos.count {
+            memos[j].at = 0
+            j += 1
+        }
+    }
 
     @inline(__always)
     func slot(_ k: Int) -> Value {
@@ -326,8 +353,7 @@ final class Kernel {
     var scratch: KLoopRun?
     var runs = 0
     var deopts = 0
-    private(set) var slowSteps = 0
-    private var spare: KRegs?
+    private(set) var spare: KRegisterFile?
 
     init?(code: [KI], consts: [Value], names: [String], caches: Int, shapes: [LoomShape], operands: [Int32], conditions: [KCondition] = [], callees: [Expr], sInit: [KS], values: Int, lists: Int, result: Int32, baseCost: Int, usesEnvironment: Bool, columns: Int = 0, memos: Int = 0, memoIndices: [Int32] = []) {
         let fused = Kernel.fuse(code)
@@ -354,7 +380,7 @@ final class Kernel {
         self.result = result
         self.baseCost = baseCost
         self.usesEnvironment = usesEnvironment
-        spare = makeRegs(generation: 1)
+        spare = makeRegisters(generation: 1)
     }
 
     private init(sharing kernel: Kernel, makesRegisters: Bool) {
@@ -376,7 +402,7 @@ final class Kernel {
         baseCost = kernel.baseCost
         usesEnvironment = kernel.usesEnvironment
         inPlaceList = kernel.inPlaceList
-        if makesRegisters { spare = makeRegs(generation: 1) }
+        if makesRegisters { spare = makeRegisters(generation: 1) }
     }
 
     func template() -> Kernel { Kernel(sharing: self, makesRegisters: false) }
@@ -568,11 +594,11 @@ final class Kernel {
         return false
     }()
 
-    private func makeRegs(generation: UInt64) -> KRegs {
-        KRegs(s: Kernel.owned(sInit), v: Kernel.owned(ContiguousArray(repeating: .null, count: values)), l: Kernel.owned(ContiguousArray(repeating: [], count: lists)),
-              lgen: Kernel.owned(ContiguousArray(repeating: 0, count: lists)), cache: Kernel.owned(ContiguousArray(repeating: 0, count: caches)),
-              columns: Kernel.owned(ContiguousArray(repeating: KColumn(), count: columnCount)), code: ContiguousArray(code), args: [],
-              memos: ContiguousArray(repeating: KTextMemo(), count: memoCount), gen: generation)
+    private func makeRegisters(generation: UInt64) -> KRegisterFile {
+        let frame = KFrame(memos: ContiguousArray(repeating: KTextMemo(), count: memoCount), gen: generation, consts: consts, shapes: shapes, names: names, operands: operands)
+        return KRegisterFile(KRegs(s: Kernel.owned(sInit), v: Kernel.owned(ContiguousArray(repeating: .null, count: values)), l: Kernel.owned(ContiguousArray(repeating: [], count: lists)),
+                                   lgen: Kernel.owned(ContiguousArray(repeating: 0, count: lists)), cache: Kernel.owned(ContiguousArray(repeating: 0, count: caches)),
+                                   columns: Kernel.owned(ContiguousArray(repeating: KColumn(), count: columnCount)), code: ContiguousArray(code), frame: frame))
     }
 
     private static func owned<T>(_ array: ContiguousArray<T>) -> ContiguousArray<T> {
@@ -581,69 +607,58 @@ final class Kernel {
         return array
     }
 
-    func frame(slots: [Value], locals: ValueBuffer, env: LoomEnvironment?, program: [Expr], loop: KLoopRun?) -> (KRegs, KFrame) {
-        var taken: KRegs?
-        swap(&taken, &spare)
-        var regs: KRegs
-        if let r = taken {
-            regs = r
-            taken = nil
-            var j = 0
-            while j < regs.s.count {
-                regs.s[j] = sInit[j]
-                j += 1
-            }
-        } else {
-            regs = makeRegs(generation: UInt64(runs) << 20)
-        }
-        let gen = regs.gen
-        return (regs, KFrame(args: [], slots: slots, target: [], locals: locals, gen: gen,
-                             consts: consts, shapes: shapes, names: names, operands: operands, env: env, program: program, loop: loop))
+    @available(macOS 10.14.4, *)
+    @inline(__always)
+    func withRegisters<T>(_ slots: [Value], _ locals: ValueBuffer, _ env: LoomEnvironment?, _ program: [Expr], _ loop: KLoopRun?, _ body: (inout KRegs) -> T) -> T {
+        let file = spare.take() ?? makeRegisters(generation: UInt64(runs) << 20)
+        file.regs.frame.begin(slots, locals, env, program, loop)
+        let result = body(&file.regs)
+        clear(&file.regs)
+        spare = file
+        return result
     }
 
-    func recycle(_ r: inout KRegs, _ f: inout KFrame) {
-        r.gen = f.gen
-        var j = 0
-        while j < r.v.count {
-            r.v[j] = .null
-            j += 1
-        }
-        j = 0
-        while j < r.l.count {
-            r.l[j] = []
-            r.lgen[j] = 0
-            j += 1
-        }
-        r.args.removeAll(keepingCapacity: true)
-        guard r.s.count == sInit.count, r.v.count == values, r.l.count == lists, r.lgen.count == lists, r.cache.count == caches,
-              r.columns.count == columnCount, r.memos.count == memoCount, r.code.count == code.count else { return }
-        spare = r
+    @available(macOS 10.14.4, *)
+    private func clear(_ regs: inout KRegs) {
+        var s = regs.s.mutableSpan
+        for index in s.indices { s[index] = sInit[index] }
+        Kernel.fill(&regs.v, .null)
+        Kernel.fill(&regs.l, [])
+        Kernel.fill(&regs.lgen, 0)
+        regs.frame.end()
+    }
+
+    @available(macOS 10.14.4, *)
+    private static func fill<T>(_ registers: inout ContiguousArray<T>, _ value: T) {
+        guard !registers.isEmpty else { return }
+        var span = registers.mutableSpan
+        for index in span.indices { span[index] = value }
     }
 
     func runInPlace(_ items: inout [Value], _ slots: [Value], _ locals: ValueBuffer, _ env: LoomEnvironment?, _ program: [Expr], _ steps: inout Int, _ r: KLoopRun) -> Bool {
         guard #available(macOS 10.14.4, *) else { return false }
         guard steps + baseCost <= VM.stepLimit, inPlaceList >= 0, Int(inPlaceList) < lists else { return false }
         runs &+= 1
-        var (regs, f) = frame(slots: slots, locals: locals, env: env, program: program, loop: r)
-        swap(&f.target, &items)
-        swap(&f.log, &r.log)
-        var st = steps
-        var ok = false
-        if execute(&regs, &f, &st), !f.log.started, st + baseCost <= VM.stepLimit {
-            steps = st + baseCost
-            ok = true
-        } else {
-            let n = Int(inPlaceList)
-            if f.log.started { swap(&regs.l[n], &f.target) }
-            for u in f.log.undo.reversed() where u.index >= 0 && u.index < f.target.count {
-                KLoopStore.revertElement(&f.target[u.index], u)
+        let ok = withRegisters(slots, locals, env, program, r) { regs in
+            swap(&regs.frame.target, &items)
+            swap(&regs.frame.log, &r.log)
+            var st = steps
+            let ok = execute(&regs, &st) && !regs.frame.log.started && st + baseCost <= VM.stepLimit
+            if ok {
+                steps = st + baseCost
+            } else {
+                let n = Int(inPlaceList)
+                if regs.frame.log.started { swap(&regs.l[n], &regs.frame.target) }
+                for u in regs.frame.log.undo.reversed() where u.index >= 0 && u.index < regs.frame.target.count {
+                    KLoopStore.revertElement(&regs.frame.target[u.index], u)
+                }
+                regs.frame.log.undo.removeAll()
+                regs.frame.log.started = false
             }
-            f.log.undo.removeAll()
-            f.log.started = false
+            swap(&regs.frame.log, &r.log)
+            swap(&regs.frame.target, &items)
+            return ok
         }
-        swap(&f.log, &r.log)
-        swap(&f.target, &items)
-        recycle(&regs, &f)
         if !ok { deopts &+= 1 }
         return ok
     }
@@ -652,34 +667,22 @@ final class Kernel {
         guard #available(macOS 10.14.4, *) else { return nil }
         guard steps + baseCost <= VM.stepLimit else { return nil }
         runs &+= 1
-        var (regs, f) = frame(slots: slots, locals: locals, env: env, program: program, loop: nil)
-        var st = steps
-        var out: Value?
-        if execute(&regs, &f, &st) {
-            st += baseCost
-            if st <= VM.stepLimit {
-                steps = st
-                out = result >= 0 ? regs.v[Int(result)] : regs.s[Int(-1 - result)].value
-            }
+        let out: Value? = withRegisters(slots, locals, env, program, nil) { regs in
+            var st = steps
+            guard execute(&regs, &st), st + baseCost <= VM.stepLimit else { return nil }
+            steps = st + baseCost
+            guard result >= 0 else { return regs.s[Int(-1 - result)].value }
+            var value = Value.null
+            swap(&value, &regs.v[Int(result)])
+            return value
         }
-        recycle(&regs, &f)
         if out == nil { deopts &+= 1 }
         return out
     }
 
     @available(macOS 10.14.4, *)
-    func execute(_ regs: inout KRegs, _ f: inout KFrame, _ st: inout Int) -> Bool {
-        swap(&f.args, &regs.args)
-        swap(&f.memos, &regs.memos)
-        var j = 0
-        while j < f.memos.count {
-            f.memos[j].at = 0
-            j += 1
-        }
-        let done = execute(&regs.code, &regs.s, &regs.v, &regs.l, &regs.lgen, &regs.cache, &regs.columns, &f, &st)
-        swap(&f.memos, &regs.memos)
-        swap(&f.args, &regs.args)
-        return done
+    func execute(_ regs: inout KRegs, _ st: inout Int) -> Bool {
+        execute(&regs.code, &regs.s, &regs.v, &regs.l, &regs.lgen, &regs.cache, &regs.columns, &regs.frame, &st)
     }
 
     @available(macOS 10.14.4, *)
@@ -1134,7 +1137,7 @@ final class Kernel {
     @inline(never)
     private func slowStep(_ i: KI, _ s: inout KRegisterBuffer<KS>, _ v: inout KRegisterBuffer<Value>, _ l: inout KRegisterBuffer<[Value]>, _ g: inout KRegisterBuffer<UInt64>,
                           _ cache: inout KRegisterBuffer<UInt64>, _ f: inout KFrame, _ st: inout Int) -> Bool {
-        slowSteps &+= 1
+        f.slowSteps &+= 1
         let d = Int(i.d)
         switch i.op {
         case .localFieldV:

@@ -449,43 +449,44 @@ enum KLoopStore {
 extension Kernel {
     func runLoop(_ loop: KLoop, _ slots: inout [Value], _ locals: inout [Value], _ env: LoomEnvironment?, _ program: [Expr], _ r: KLoopRun) -> Bool {
         guard #available(macOS 10.14.4, *) else { return false }
-        var (regs, f) = frame(slots: [], locals: ValueBuffer(locals), env: env, program: program, loop: r)
-        swap(&f.slots, &slots)
-        swap(&f.log, &r.log)
-        var st = r.start
-        let completed = execute(&regs, &f, &st)
-        f.locals = .empty
-        swap(&f.slots, &slots)
-        if completed {
-            for h in loop.homes {
-                let at = Int(h.local)
-                guard at >= 0, at < locals.count, h.reg >= 0, Int(h.reg) < (h.scalar ? regs.s.count : regs.v.count) else { continue }
-                if h.scalar {
-                    locals[at] = regs.s[Int(h.reg)].value
-                } else {
-                    var x = Value.null
-                    swap(&x, &regs.v[Int(h.reg)])
-                    locals[at] = x
+        return withRegisters([], .empty, env, program, r) { regs in
+            regs.frame.locals = ValueBuffer(locals)
+            swap(&regs.frame.slots, &slots)
+            swap(&regs.frame.log, &r.log)
+            var st = r.start
+            let completed = execute(&regs, &st)
+            regs.frame.locals = .empty
+            swap(&regs.frame.slots, &slots)
+            if completed {
+                for h in loop.homes {
+                    let at = Int(h.local)
+                    guard at >= 0, at < locals.count, h.reg >= 0, Int(h.reg) < (h.scalar ? regs.s.count : regs.v.count) else { continue }
+                    if h.scalar {
+                        locals[at] = regs.s[Int(h.reg)].value
+                    } else {
+                        var x = Value.null
+                        swap(&x, &regs.v[Int(h.reg)])
+                        locals[at] = x
+                    }
+                }
+            } else if regs.frame.log.started {
+                for u in regs.frame.log.undo.reversed() { KLoopStore.revert(&slots, u) }
+                regs.frame.log.undo.removeAll()
+                for h in loop.homes where h.live {
+                    let at = Int(h.local)
+                    guard at >= 0, at < locals.count, h.shadow >= 0, Int(h.shadow) < (h.scalar ? regs.s.count : regs.v.count) else { continue }
+                    if h.scalar {
+                        locals[at] = regs.s[Int(h.shadow)].value
+                    } else {
+                        var x = Value.null
+                        swap(&x, &regs.v[Int(h.shadow)])
+                        locals[at] = x
+                    }
                 }
             }
-        } else if f.log.started {
-            for u in f.log.undo.reversed() { KLoopStore.revert(&slots, u) }
-            f.log.undo.removeAll()
-            for h in loop.homes where h.live {
-                let at = Int(h.local)
-                guard at >= 0, at < locals.count, h.shadow >= 0, Int(h.shadow) < (h.scalar ? regs.s.count : regs.v.count) else { continue }
-                if h.scalar {
-                    locals[at] = regs.s[Int(h.shadow)].value
-                } else {
-                    var x = Value.null
-                    swap(&x, &regs.v[Int(h.shadow)])
-                    locals[at] = x
-                }
-            }
+            swap(&regs.frame.log, &r.log)
+            return completed
         }
-        swap(&f.log, &r.log)
-        recycle(&regs, &f)
-        return completed
     }
 }
 
