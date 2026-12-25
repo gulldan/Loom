@@ -2,11 +2,7 @@ import Foundation
 import LoomCore
 import LoomCoreAnimationCA
 
-public enum LoomTabGroup {
-    public static var lensEnabled: () -> Bool = { !LoomView.input.reducesTransparency }
-    public static var reduceMotion: () -> Bool = { LoomView.input.reducesMotion }
-    public static var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
-    public static var eventTime: () -> TimeInterval = { LoomView.input.eventTime }
+extension LoomTabGroup {
     static let settleDuration: TimeInterval = 0.22
     static let selectionDuration: TimeInterval = 0.4
     static let restingBlurRadius: CGFloat = 16
