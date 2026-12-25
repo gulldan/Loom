@@ -1,5 +1,4 @@
 import Foundation
-import LoomCore
 
 enum GlassLensMotion {
     static func startTime(receipt: Double, replaying: Bool, grid: MetalGlassSegmentedLens.FrameGrid?, timerTime: @autoclosure () -> Double?) -> Double? {
@@ -31,7 +30,7 @@ enum GlassLensMotion {
     }
 }
 
-struct GlassLensFlex {
+public struct GlassLensFlex {
     private struct Limits {
         let width: ClosedRange<Double>
         let height: ClosedRange<Double>
@@ -83,19 +82,21 @@ struct GlassLensFlex {
     private var isActive = false
     private var shown = 0.0
 
+    public init() {}
+
     static func soft(_ value: Double, in range: ClosedRange<Double>) -> Double {
         let room = (range.upperBound - range.lowerBound) / 3
         let edge = min(range.upperBound, max(range.lowerBound, value))
         return room > 0 ? edge + room * tanh(0.55 * (value - edge) / room) : edge
     }
 
-    func isSettled(at time: Double) -> Bool {
+    public func isSettled(at time: Double) -> Bool {
         !isActive || abs(tracker.acceleration ?? 0) < 2 && [width, height, drift].allSatisfy { $0.isSettled(at: time) }
     }
 
-    mutating func reset() { self = GlassLensFlex() }
+    public mutating func reset() { self = GlassLensFlex() }
 
-    mutating func follow(_ center: Double, from start: Double, size: CGSize, lifted: Bool, at time: Double, period: Double) {
+    public mutating func follow(_ center: Double, from start: Double, size: CGSize, lifted: Bool, at time: Double, period: Double) {
         if !lifted, isSettled(at: time) { reset() }
         if !isActive {
             guard lifted else { return }
@@ -113,14 +114,14 @@ struct GlassLensFlex {
         drift.retarget((1 - wide) / 2 * Double(size.width) * ((tracker.velocity ?? 0) < 0 ? -1 : 1), spring: limits.spring, at: time)
     }
 
-    func apply(to frame: CGRect, at time: Double) -> CGRect {
+    public func apply(to frame: CGRect, at time: Double) -> CGRect {
         guard !isSettled(at: time) else { return frame }
         let scale = width.value(at: time), w = Double(frame.width) * scale, h = Double(frame.height) * height.value(at: time)
         return CGRect(x: Double(frame.midX) + drift.value(at: time) * scale - w / 2, y: Double(frame.midY) - h / 2, width: w, height: h)
     }
 }
 
-struct LoomGlassLensSprings {
+public struct LoomGlassLensSprings {
     private var x = MetalGlassSpringValue(0)
     private var y = MetalGlassSpringValue(0)
     private var width = MetalGlassSpringValue(0)
@@ -128,11 +129,13 @@ struct LoomGlassLensSprings {
     private var progress = MetalGlassSpringValue(0)
     private var optics = MetalGlassSpringValue(0)
     private var lifted = -Double.infinity
-    var followsTabs = false
+    public var followsTabs = false
     private var queued: [(receipt: Double, frame: CGRect, progress: Double)] = []
-    private(set) var isPlaced = false
+    public private(set) var isPlaced = false
 
-    mutating func place(_ frame: CGRect, progress: Double) {
+    public init(followsTabs: Bool = false) { self.followsTabs = followsTabs }
+
+    public mutating func place(_ frame: CGRect, progress: Double) {
         x = MetalGlassSpringValue(anchor(frame).x)
         y = MetalGlassSpringValue(anchor(frame).y)
         width = MetalGlassSpringValue(Double(frame.width))
@@ -143,17 +146,24 @@ struct LoomGlassLensSprings {
         isPlaced = true
     }
 
-    mutating func move(to frame: CGRect, progress: Double, receipt: Double) {
+    public mutating func move(to frame: CGRect, progress: Double, receipt: Double) {
         let last = queued.last?.progress ?? self.progress.target
         if progress > last { lifted = receipt }
         queued.append((followsTabs && progress < last ? max(receipt, lifted + GlassLensMotion.tabHold) : receipt, frame, progress))
     }
 
-    mutating func startQueued(replaying: Bool, grid: @autoclosure () -> MetalGlassSegmentedLens.FrameGrid?, timerTime: @autoclosure () -> Double?) {
+    public mutating func startQueued(replaying: Bool, grid: @autoclosure () -> MetalGlassSegmentedLens.FrameGrid?, timerTime: @autoclosure () -> Double?) {
         while let next = queued.first,
               let start = GlassLensMotion.startTime(receipt: next.receipt, replaying: replaying, grid: grid(), timerTime: timerTime()) {
             queued.removeFirst()
             retarget(next.frame, progress: next.progress, at: start)
+        }
+    }
+
+    public mutating func start(until time: Double) {
+        while let next = queued.first, next.receipt <= time {
+            queued.removeFirst()
+            retarget(next.frame, progress: next.progress, at: next.receipt)
         }
     }
 
@@ -175,13 +185,13 @@ struct LoomGlassLensSprings {
         optics.retarget(goal, spring: springs.optics, at: time, quantum: quantum)
     }
 
-    func frame(at time: Double, grid: MetalGlassSegmentedLens.FrameGrid?) -> CGRect {
+    public func frame(at time: Double, grid: MetalGlassSegmentedLens.FrameGrid?) -> CGRect {
         let w = max(0, value(width, at: time, grid: grid)), h = max(0, value(height, at: time, grid: grid))
         let part: Double = followsTabs ? 0.5 : 0
         return CGRect(x: value(x, at: time, grid: grid) - w * part, y: value(y, at: time, grid: grid) - h * part, width: w, height: h)
     }
 
-    var goal: CGRect {
+    public var goal: CGRect {
         let part: Double = followsTabs ? 0.5 : 0
         return CGRect(x: x.target - width.target * part, y: y.target - height.target * part, width: width.target, height: height.target)
     }
@@ -190,11 +200,11 @@ struct LoomGlassLensSprings {
         followsTabs ? (Double(frame.midX), Double(frame.midY)) : (Double(frame.minX), Double(frame.minY))
     }
 
-    func progress(at time: Double, grid: MetalGlassSegmentedLens.FrameGrid?) -> Double {
+    public func progress(at time: Double, grid: MetalGlassSegmentedLens.FrameGrid?) -> Double {
         min(1, max(0, value(progress, at: time, grid: grid)))
     }
 
-    func optics(at time: Double, grid: MetalGlassSegmentedLens.FrameGrid?) -> Double {
+    public func optics(at time: Double, grid: MetalGlassSegmentedLens.FrameGrid?) -> Double {
         min(1, max(0, value(optics, at: time, grid: grid)))
     }
 
@@ -202,11 +212,11 @@ struct LoomGlassLensSprings {
         spring.value(at: time, steps: spring.quantum > 0 ? grid?.linkSteps(from: spring.startTime, to: time, rate: 300) : nil)
     }
 
-    func isSettled(at time: Double) -> Bool {
+    public func isSettled(at time: Double) -> Bool {
         queued.isEmpty && [x, y, width, height, progress, optics].allSatisfy { $0.isSettled(at: time) }
     }
 
-    mutating func remove() {
+    public mutating func remove() {
         queued = []
         isPlaced = false
     }

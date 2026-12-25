@@ -43,7 +43,7 @@ public struct LoomTabGroupState {
 
     public static let previewScale: CGFloat = 1.15
 
-    public let elastic: Bool
+    public var elastic: Bool
     public private(set) var contents = Contents()
     public private(set) var selectedIndex = 0
     public private(set) var allowsReordering = false

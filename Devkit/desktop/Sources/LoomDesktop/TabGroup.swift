@@ -1,6 +1,21 @@
 import CLoomHost
 import Foundation
 import LoomCore
+#if os(Linux) || os(Windows)
+import LoomUI
+
+private extension Screen {
+    var stillsTabs: Bool { hostingView == nil ? reducesMotion : LoomTabGroup.reduceMotion() }
+    var tabTime: Double { hostingView == nil ? clock.now : LoomTabGroup.now() }
+    var tabEventTime: Double { hostingView == nil ? clock.now : LoomTabGroup.eventTime() }
+}
+#else
+private extension Screen {
+    var stillsTabs: Bool { reducesMotion }
+    var tabTime: Double { clock.now }
+    var tabEventTime: Double { clock.now }
+}
+#endif
 
 extension TabGroupPoses.Pose: Blended {
     func blended(_ to: TabGroupPoses.Pose, _ t: Double) -> TabGroupPoses.Pose {
@@ -32,11 +47,21 @@ final class TabGroup {
     static let selectionDuration = 0.4
     static var holdHand: (Bool) -> Void = { $0 ? loom_cursor_hold(UInt32(LOOM_CURSOR_CLOSED_HAND)) : loom_cursor_release() }
 
+    #if os(Linux) || os(Windows)
+    static var lensEnabled: () -> Bool = { LoomTabGroup.lensEnabled() }
+    #else
+    static var lensEnabled: () -> Bool = { true }
+    #endif
+
     private let id: String
     private let stateName: String
+    private let isElastic: Bool
+    private let overlap: CGFloat
+    let inks: (neutral: String, selected: String)?
     private(set) weak var group: Element?
     private(set) weak var container: Element?
     private var items: [Element] = []
+    private var icons: Set<ObjectIdentifier> = []
     private var state = LoomTabGroupState(elastic: false)
     private var poses = TabGroupPoses()
     private var moves: [ObjectIdentifier: Track<TabGroupPoses.Pose>] = [:]
@@ -46,12 +71,20 @@ final class TabGroup {
     private(set) weak var pickup: Element?
     private var pickupFrame = CGRect.zero
     private var pickupPlate = Track(0.0)
+    private var lens: TabLens?
+    private var pickupLens: TabLens?
+    private var liftEnd = 0.0
     private var isStill = false
+    var magnification: CGFloat = 1
+    var ink: String?
 
     init?(_ document: Document) {
         guard let id = document.meta["tabGroup"]?.asString, !id.isEmpty else { return nil }
         self.id = id
         stateName = document.meta["tabGroupState"]?.asString ?? "tabGroup"
+        isElastic = document.meta["tabGroupElasticSelection"] == .bool(true)
+        overlap = CGFloat(document.meta["tabGroupOverlap"]?.asDouble ?? 0)
+        inks = document.meta["tabGroupInk"]?.asString.flatMap { neutral in document.meta["tabGroupSelectedInk"]?.asString.map { (neutral, $0) } }
     }
 
     deinit {
@@ -59,6 +92,9 @@ final class TabGroup {
     }
 
     var isEmpty: Bool { items.isEmpty }
+    var hasLens: Bool { lens != nil }
+    var showsLens: Bool { pill.target > 0 }
+    var bar: CGRect { CGRect(origin: CGPoint(x: -origin.x, y: -origin.y), size: state.contents.size) }
     var isHeld: Bool { state.gesture != nil }
     var isReordering: Bool { state.reorderGesture != nil }
 
@@ -82,13 +118,15 @@ final class TabGroup {
             moves = moves.filter { contents.keys.contains($0.key) }
         }
         if settings.hidden { return }
-        if isStill != screen.reducesMotion {
+        let lensChanged = followLensMode(screen)
+        if isStill != screen.stillsTabs {
             isStill.toggle()
             cancel(screen, animated: false)
             select(screen, animated: false)
         }
-        if pickup != nil, !isReordering, pickupPlate.value(at: screen.clock.now) == 0 { pickup = nil }
-        let refresh = state.refresh(after: change, lensChanged: false, pickedUp: pickup != nil) { !poses.isPlaced(centers, pixelScale: screen.painter.scale) }
+        if pickup != nil, !isReordering, pickupPlate.value(at: screen.clock.now) == 0 { dropPickup() }
+        icons = lens == nil || inks == nil ? [] : Set(LoomTabGroupElements.icons(id, in: items).map(ObjectIdentifier.init))
+        let refresh = state.refresh(after: change, lensChanged: lensChanged, pickedUp: pickup != nil) { !poses.isPlaced(centers, pixelScale: screen.painter.scale) }
         if refresh.placesItems { placeItems(screen, .immediate) }
         switch refresh.selection {
         case .jumps: select(screen, animated: false)
@@ -96,6 +134,19 @@ final class TabGroup {
         case .slides: select(screen, animated: true)
         }
     }
+
+    private func followLensMode(_ screen: Screen) -> Bool {
+        let shows = screen.painter.glass.enabled && Self.lensEnabled()
+        guard shows != (lens != nil) else { return false }
+        finish(screen, .immediate)
+        dropPickup()
+        lens = shows ? TabLens() : nil
+        (state.elastic, state.stretchesUntilReorder) = (shows && isElastic, shows)
+        for e in items { pose(e, scale: 1, .immediate, at: screen.clock.now) }
+        return true
+    }
+
+    private func dropPickup() { (pickup, pickupLens) = (nil, nil) }
 
     private func settings(_ screen: Screen) -> LoomTabGroupState.Settings { LoomTabGroupState.Settings(screen.runtime.value(of: stateName) ?? .null) }
 
@@ -111,29 +162,42 @@ final class TabGroup {
     }
 
     func press(_ screen: Screen, at p: CGPoint) -> Bool {
-        let p = local(p), layout = layout(screen), now = screen.clock.now
+        _ = followLensMode(screen)
+        let p = local(p), layout = layout(screen), now = screen.clock.now, pressedAt = screen.tabEventTime
         guard let group, !group.style.disabled, !screen.isBusy(group), hits(p), !settings(screen).hidden,
               let index = state.item(at: p, in: layout, shownCenter: { shownCenter($0, at: now) }) else { return false }
         finish(screen, .immediate)
-        pickup = nil
+        dropPickup()
         let rest = rest(items[index]).midX + origin.x, center = state.allowsReordering ? shownCenter(index, at: now) : layout.itemFrames[index].midX
-        state.press(index, at: p, center: center, resting: rest + poses[ObjectIdentifier(items[index])].offset, timestamp: now, in: layout)
+        state.press(index, at: p, center: center, resting: rest + poses[ObjectIdentifier(items[index])].offset, timestamp: pressedAt, in: layout)
         if state.gesture?.heldPosition != nil { pose(items[index], offset: center - rest, .immediate, at: now) }
         select(screen, animated: true)
+        if state.stretches, !screen.stillsTabs {
+            liftEnd = pressedAt + LoomGlassTouchPlan.barLiftDuration
+            screen.painter.stretch(group, from: p, to: p)
+        }
         return true
     }
 
-    func drag(_ screen: Screen, to p: CGPoint) -> Bool {
-        guard isHeld else { return false }
-        switch state.drag(to: local(p), timestamp: screen.clock.now, in: layout(screen)) {
-        case .none, .still, .selects(moved: false): break
+    func drag(_ screen: Screen, to p: CGPoint) -> Bool { drag(screen, to: p, at: screen.tabEventTime) }
+
+    private func drag(_ screen: Screen, to p: CGPoint, at timestamp: Double) -> Bool {
+        guard let start = state.gesture?.start else { return false }
+        var p = local(p)
+        if state.stretches {
+            p.x = start.x + (p.x - start.x).rounded()
+            if let group, !screen.stillsTabs { screen.painter.stretch(group, from: start, to: p, follows: timestamp >= liftEnd) }
+        }
+        switch state.drag(to: p, timestamp: timestamp, in: layout(screen)) {
+        case .none, .still, .selects(moved: false): if state.stretches { moveMarker(screen, .immediate) }
         case .selects(moved: true): select(screen, animated: false)
         case let .reorders(started):
             guard let source = state.gesture?.sourceIndex else { break }
             if started {
                 Self.holdHand(true)
+                if let group { screen.painter.relax(group, animated: !screen.stillsTabs) }
                 select(screen, animated: false)
-                if !screen.reducesMotion { (pickup, pickupPlate) = (items[source], Track(1)) }
+                if !screen.stillsTabs { (pickup, pickupPlate, pickupLens) = (items[source], Track(1), lens.map { _ in TabLens() }) }
             }
             placeItems(screen, settling(screen))
             moveMarker(screen, source == state.selectedIndex ? .immediate : settling(screen))
@@ -144,7 +208,7 @@ final class TabGroup {
     func release(_ screen: Screen, at p: CGPoint) -> Bool {
         guard let pressed = state.gesture else { return false }
         if pressed.reordersTabs { return drop(screen, at: p) }
-        if pressed.isDragging { _ = drag(screen, to: p) }
+        if pressed.isDragging { _ = drag(screen, to: p, at: screen.tabTime) }
         let released = state.gesture ?? pressed
         finish(screen, settling(screen))
         let choice = state.choose(released)
@@ -160,7 +224,7 @@ final class TabGroup {
     private func drop(_ screen: Screen, at p: CGPoint) -> Bool {
         guard layout(screen).keepsReorder(at: local(p)) else { return cancel(screen) }
         let shown = Dictionary(items.indices.map { (items[$0].style.id, shownCenter($0, at: screen.clock.now)) }, uniquingKeysWith: { first, _ in first })
-        _ = state.drag(to: local(p), timestamp: screen.clock.now, in: layout(screen))
+        _ = state.drag(to: local(p), timestamp: screen.tabTime, in: layout(screen))
         guard let drag = state.reorderGesture else { return true }
         let id = items[drag.sourceIndex].style.id
         state.reorder(drag)
@@ -181,7 +245,7 @@ final class TabGroup {
         let transition = animated ? settling(screen) : .immediate
         guard let gesture = state.gesture else {
             if !animated, pickup != nil {
-                pickup = nil
+                dropPickup()
                 moveMarker(screen, .immediate)
             }
             return false
@@ -191,15 +255,18 @@ final class TabGroup {
         return true
     }
 
-    private func settling(_ screen: Screen) -> LoomSegmentsTransition { screen.reducesMotion ? .immediate : .easeOut(Self.settleDuration) }
+    private func settling(_ screen: Screen) -> LoomSegmentsTransition { screen.stillsTabs ? .immediate : .easeOut(Self.settleDuration) }
 
     private func finish(_ screen: Screen, _ transition: LoomSegmentsTransition, placesItems: Bool = true) {
+        let stretched = state.stretches
         guard let ended = state.endGesture() else { return }
+        if stretched, let group { screen.painter.relax(group, animated: transition.duration > 0) }
         if placesItems, ended.reordersTabs || ended.heldPosition != nil { placeItems(screen, transition) }
         guard ended.reordersTabs else { return }
         Self.holdHand(false)
         _ = pickupPlate.aim(0, transition.curve, at: screen.clock.now)
-        if transition.duration == 0 { pickup = nil }
+        pickupLens?.aim(TabGroupPill.dropped(pickupFrame), progress: 0, animated: true, at: screen.clock.now)
+        if transition.duration == 0 { dropPickup() }
     }
 
     private func preview(_ screen: Screen, animated: Bool) {
@@ -207,8 +274,8 @@ final class TabGroup {
     }
 
     private func select(_ screen: Screen, animated: Bool, previews: Bool = true) {
-        let still = screen.reducesMotion, animated = animated && !still, transition = animated ? LoomSegmentsTransition.spring(Self.selectionDuration) : .immediate
-        for (index, e) in items.enumerated() { pose(e, scale: state.itemScale(index, nativeLens: false, reduceMotion: still), transition, at: screen.clock.now) }
+        let still = screen.stillsTabs, animated = animated && !still, transition = animated ? LoomSegmentsTransition.spring(Self.selectionDuration) : .immediate
+        for (index, e) in items.enumerated() { pose(e, scale: state.itemScale(index, nativeLens: lens != nil, reduceMotion: still), transition, at: screen.clock.now) }
         moveMarker(screen, transition)
         if previews { preview(screen, animated: animated) }
     }
@@ -219,7 +286,7 @@ final class TabGroup {
     }
 
     private func layout(_ screen: Screen) -> LoomTabGroupLayout {
-        LoomTabGroupLayout(size: state.contents.size, count: items.count, scale: screen.painter.scale, rightToLeft: screen.rightToLeft)
+        LoomTabGroupLayout(size: state.contents.size, count: items.count, scale: screen.painter.scale, rightToLeft: screen.rightToLeft, overlap: lens == nil ? 0 : overlap)
     }
 
     private var origin: CGPoint {
@@ -241,7 +308,10 @@ final class TabGroup {
         for (index, e) in items.enumerated() {
             let rest = rest(e), center = rest.midX + origin, offset = state.itemCenter(index, width: rest.width, in: layout) - center
             pose(e, offset: offset, index == dragged ? .immediate : transition, at: screen.clock.now, from: shown[e.style.id].map { $0 - center })
-            if index == dragged { pickupFrame = LoomTabGroupLayout.lifted(rest.offsetBy(dx: offset, dy: 0), nativeLens: false) }
+            if index == dragged {
+                pickupFrame = fitted(LoomTabGroupLayout.lifted(rest.offsetBy(dx: offset, dy: 0), nativeLens: lens != nil))
+                pickupLens?.aim(pickupFrame, progress: 1, animated: false, at: screen.clock.now)
+            }
         }
         poses.place(centers, pixelScale: screen.painter.scale)
     }
@@ -253,20 +323,29 @@ final class TabGroup {
         _ = moves[id, default: Track(TabGroupPoses.Pose())].aim(poses[id], transition.curve, at: time)
     }
 
+    private func fitted(_ frame: CGRect) -> CGRect { lens == nil ? frame : frame.insetBy(dx: 2, dy: 0) }
+
     private func moveMarker(_ screen: Screen, _ transition: LoomSegmentsTransition) {
-        let look = state.pill(in: layout(screen), nativeLens: false, reduceMotion: screen.reducesMotion, origin: origin, press: nil) { (rest(items[$0]), poses[ObjectIdentifier(items[$0])].offset) }
+        let look = state.pill(in: layout(screen), nativeLens: lens != nil, reachesEdges: lens != nil, reduceMotion: screen.stillsTabs, origin: origin, press: nil) { (rest(items[$0]), poses[ObjectIdentifier(items[$0])].offset) }
         let fade = transition.duration > 0 ? LoomSegmentsTransition.easeOut(transition.duration).curve : nil
         _ = place.aim(look.frame, transition.curve, at: screen.clock.now)
-        _ = pill.aim(Double(look.pill), fade, at: screen.clock.now)
+        let frame = look.isLifted ? fitted(look.frame) : look.frame
+        lens?.aim(frame, progress: look.isLifted ? 1 : 0, animated: transition.duration > 0, at: screen.clock.now)
+        _ = pill.aim(Double(lens == nil ? look.pill : look.lens), fade, at: screen.clock.now)
         _ = plate.aim(Double(look.plate), fade, at: screen.clock.now)
     }
 
     func pose(of e: Element, at time: Double) -> (pose: TabGroupPoses.Pose, moves: Bool)? {
-        guard let move = moves[ObjectIdentifier(e)] else { return nil }
+        let grown = magnification != 1 && state.contents.keys.contains(ObjectIdentifier(e)) ? magnification : 1
+        guard let move = moves[ObjectIdentifier(e)] else { return grown == 1 ? nil : (TabGroupPoses.Pose(scale: grown), false) }
         let pose = move.value(at: time), runs = move.moves(at: time)
         if !runs, pose == TabGroupPoses.Pose() { moves[ObjectIdentifier(e)] = nil }
-        return (pose, runs)
+        return (TabGroupPoses.Pose(offset: pose.offset, scale: pose.scale * grown), runs)
     }
+
+    func look(at time: Double) -> TabLens.Look? { lens?.look(at: time) }
+    func pickedLook(at time: Double) -> TabLens.Look? { pickup == nil ? nil : pickupLens?.look(at: time) }
+    func ink(of e: Element) -> String? { ink.flatMap { icons.contains(ObjectIdentifier(e)) ? $0 : nil } }
 
     func marker(at time: Double) -> Marker {
         let plates = [(place.value(at: time), place.target.height / 2, plate.value(at: time)), (pickupFrame, 28, pickup == nil ? 0 : pickupPlate.value(at: time))]

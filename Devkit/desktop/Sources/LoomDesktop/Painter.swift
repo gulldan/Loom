@@ -547,6 +547,7 @@ final class Painter {
     }
 
     private func drawChildren(_ e: Element, _ canvas: Canvas, _ visible: Area) {
+        if let tabs, tabs.hasLens, e === tabs.container { return drawTabs(tabs, e, canvas, visible) }
         if let tabs, e === tabs.group, e === tabs.container { drawMarker(tabs, canvas) }
         guard repeats, !e.kind.isTransparent, let copies = LoomReplicas(e.style.replicate, limit: replicaLimit) else {
             return drawOnce(e, canvas, visible)
@@ -583,7 +584,7 @@ final class Painter {
         return false
     }
 
-    private func drawOnce(_ e: Element, _ canvas: Canvas, _ visible: Area) {
+    func drawOnce(_ e: Element, _ canvas: Canvas, _ visible: Area) {
         if skipsContainers, showsPlainly(e) {
             listed += 1
             let isListed = isListing
@@ -688,6 +689,7 @@ final class Painter {
     func draw(_ e: Element, _ look: Look, _ canvas: Canvas, _ visible: Area, raised: Bool = false) {
         if hidesDividers, e.kind == .divider { return }
         if drawsGone, animations.isTaken(e) { return }
+        if let tabs, let ink = tabs.ink(of: e) { return drawInked(e, look, ink, tabs, canvas, visible) }
         var canvas = canvas
         if canvas.isExact || !exactFrames.isEmpty { canvas.isExact = exactFrames.contains(e.style.id) }
         let (isListed, isReplaying) = (isListing, replays)
@@ -738,7 +740,7 @@ final class Painter {
         arrive(e, in: canvas.place)
         let moving = transitions.pose(e)
         if let offset = moving?.offset { canvas.t = canvas.t.moved(Double(offset.x), Double(offset.y)) }
-        if let tabs, e === tabs.container, e !== tabs.group { drawMarker(tabs, canvas.moved(Double(e.frame.minX), Double(e.frame.minY), opacity: 1)) }
+        if let tabs, !tabs.hasLens, e === tabs.container, e !== tabs.group { drawMarker(tabs, canvas.moved(Double(e.frame.minX), Double(e.frame.minY), opacity: 1)) }
         let leaf = !e.hasChildren
         let (shown, wakesUnlessCulled) = animated(e, deferringWake: leaf)
         var culled = false
